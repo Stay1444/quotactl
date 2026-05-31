@@ -1,0 +1,7 @@
+/target
+.env
+.env.*
+*.log
+*.har
+*.pem
+*.key
