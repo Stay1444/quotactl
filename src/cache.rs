@@ -58,6 +58,23 @@ impl QuotaSnapshot {
         self.age() > threshold
     }
 
+    /// True if any window is in cooldown (exhausted with a known reset) whose
+    /// reset time has already passed. The cached snapshot still reports the
+    /// window as limited even though the quota has since replenished, so it
+    /// needs a fresh fetch regardless of its age.
+    pub fn has_expired_cooldown(&self) -> bool {
+        let now = Utc::now();
+        self.windows
+            .values()
+            .any(|w| w.is_exhausted() && w.resets_at.map(|r| r <= now).unwrap_or(false))
+    }
+
+    /// Whether this snapshot should be re-fetched: either it is older than the
+    /// staleness threshold, or a cached cooldown has expired.
+    pub fn needs_refresh(&self, threshold: Duration) -> bool {
+        self.is_stale(threshold) || self.has_expired_cooldown()
+    }
+
     pub fn time_until_subscription_expiry(&self) -> Option<Duration> {
         self.subscription_expires_at.map(|expires_at| {
             let d = expires_at - Utc::now();
@@ -199,6 +216,51 @@ mod tests {
             resets_at: None,
         };
         assert!(!available.is_exhausted());
+    }
+
+    fn snapshot_with_window(window: LimitWindow) -> QuotaSnapshot {
+        let mut windows = HashMap::new();
+        windows.insert("messages".to_string(), window);
+        QuotaSnapshot {
+            account_id: "id".to_string(),
+            plan: None,
+            subscription_expires_at: None,
+            windows,
+            fetched_at: Utc::now(),
+            fetch_error: None,
+        }
+    }
+
+    #[test]
+    fn expired_cooldown_forces_refresh_even_when_fresh() {
+        let threshold = Duration::minutes(30);
+
+        // Exhausted window whose reset is in the past → needs refresh.
+        let expired = snapshot_with_window(LimitWindow {
+            remaining: Some(0),
+            limit: Some(100),
+            resets_at: Some(Utc::now() - Duration::minutes(1)),
+        });
+        assert!(expired.has_expired_cooldown());
+        assert!(expired.needs_refresh(threshold));
+
+        // Exhausted window still cooling down → no forced refresh while fresh.
+        let cooling = snapshot_with_window(LimitWindow {
+            remaining: Some(0),
+            limit: Some(100),
+            resets_at: Some(Utc::now() + Duration::hours(1)),
+        });
+        assert!(!cooling.has_expired_cooldown());
+        assert!(!cooling.needs_refresh(threshold));
+
+        // Not exhausted → reset time passing is irrelevant.
+        let available = snapshot_with_window(LimitWindow {
+            remaining: Some(50),
+            limit: Some(100),
+            resets_at: Some(Utc::now() - Duration::minutes(1)),
+        });
+        assert!(!available.has_expired_cooldown());
+        assert!(!available.needs_refresh(threshold));
     }
 
     #[test]

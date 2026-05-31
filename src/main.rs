@@ -58,7 +58,7 @@ async fn cmd_status() -> Result<()> {
         .filter(|a| {
             cache
                 .get(&a.id)
-                .map(|s| s.is_stale(threshold))
+                .map(|s| s.needs_refresh(threshold))
                 .unwrap_or(true)
         })
         .collect();

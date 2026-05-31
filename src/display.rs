@@ -36,10 +36,23 @@ pub fn print_dashboard(
 
     for provider in providers {
         print_section_header(&provider);
-        for (account, snap) in snapshots
+
+        let mut rows: Vec<&(Account, Option<&QuotaSnapshot>)> = snapshots
             .iter()
             .filter(|(account, _)| account.provider == provider)
-        {
+            .collect();
+        // Most actionable first: available now → available soon → weekly
+        // cooldown → free → no data.
+        rows.sort_by(|a, b| {
+            account_load(&a.1)
+                .partial_cmp(&account_load(&b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for (i, (account, snap)) in rows.into_iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
             print_account_row(account, snap);
         }
         println!();
@@ -70,56 +83,58 @@ fn print_account_row(account: &Account, snap: &Option<&QuotaSnapshot>) {
     match snap {
         None => {
             println!(
-                "   {}  {}  {}",
+                "  {} {}  {}  {} {}",
+                "○".dimmed(),
                 label.bold(),
-                "no data yet".dimmed(),
-                ident.dimmed()
+                ident.dimmed(),
+                "·".dimmed(),
+                "no data yet".dimmed()
             );
         }
 
         Some(snap) if snap.fetch_error.is_some() => {
             let err = snap.fetch_error.as_deref().unwrap_or("unknown error");
             println!(
-                "   {}  {:<30}  {} {}",
+                "  {} {}  {}  {} {} {}",
+                "●".red(),
                 label.bold(),
                 ident.dimmed(),
+                "·".dimmed(),
                 "error:".red().bold(),
                 err.red()
             );
         }
 
         Some(snap) => {
-            let plan = format!(
-                "{:<14}",
-                snap.plan
-                    .as_deref()
-                    .map(pretty_plan)
-                    .unwrap_or_else(|| "plan unknown".to_string())
-            );
+            let (dot, dot_style) = status_indicator(snap);
+            let plan = snap
+                .plan
+                .as_deref()
+                .map(pretty_plan)
+                .unwrap_or_else(|| "plan unknown".to_string());
             let subscription_expiry = render_subscription_expiry(snap);
 
             println!(
-                "   {}  {:<30}  {}  {}",
+                "  {} {}  {}  {} {}  {} {}",
+                dot.style(dot_style),
                 label.bold(),
-                ident.dimmed().to_string(),
+                ident.dimmed(),
+                "·".dimmed(),
                 plan.dimmed(),
+                "·".dimmed(),
                 subscription_expiry
             );
 
             let windows = ordered_windows(snap);
             if windows.is_empty() {
-                println!("     {}", "no quota data".dimmed());
+                println!("    {}", "no quota data".dimmed());
             } else {
-                println!(
-                    "     {:<10}  {:<27}  {:<13}  {}",
-                    "Window".dimmed(),
-                    "Used".dimmed(),
-                    "Remaining".dimmed(),
-                    "Reset".dimmed()
-                );
-                for (name, window) in windows {
+                let last = windows.len() - 1;
+                for (i, (name, window)) in windows.iter().enumerate() {
+                    let connector = if i == last { "└─" } else { "├─" };
                     println!(
-                        "     {:<10}  {:<27}  {:<13}  {}",
+                        "    {} {:<10}  {}  {:<13}  {}",
+                        connector.dimmed(),
                         window_label(name).dimmed(),
                         render_usage(window),
                         render_remaining(window),
@@ -128,6 +143,76 @@ fn print_account_row(account: &Account, snap: &Option<&QuotaSnapshot>) {
                 }
             }
         }
+    }
+}
+
+/// Cooldowns at or under this are treated as "available soon" (e.g. 5h
+/// windows); longer ones are weekly-scale lockouts.
+const SOON_THRESHOLD_SECS: i64 = 24 * 3600;
+
+/// Sort key grouping accounts into actionability tiers, then ordering within
+/// each tier. Lower compares first:
+///   0 available now    → least-used first (most headroom)
+///   1 available soon   → shortest cooldown first
+///   2 weekly cooldown  → shortest cooldown first
+///   3 free plan        → can't run tools here, so sink below paid accounts
+///   4 no data / error  → bottom
+fn account_load(snap: &Option<&QuotaSnapshot>) -> (u8, f64, i64) {
+    let Some(s) = snap else {
+        return (4, 0.0, 0);
+    };
+    if s.fetch_error.is_some() {
+        return (4, 0.0, 0);
+    }
+
+    let max_pct = s
+        .windows
+        .values()
+        .filter_map(|w| w.pct_used())
+        .fold(0.0_f64, f64::max);
+
+    let is_free = s
+        .plan
+        .as_deref()
+        .map(|p| p.to_lowercase().contains("free"))
+        .unwrap_or(false);
+    if is_free {
+        return (3, max_pct, 0);
+    }
+
+    // Available again only once every exhausted window has reset, so the
+    // binding cooldown is the longest reset among exhausted windows.
+    let cooldown = s
+        .windows
+        .values()
+        .filter(|w| w.is_exhausted())
+        .map(|w| w.time_until_reset().map(|d| d.num_seconds()).unwrap_or(0))
+        .max();
+
+    match cooldown {
+        None => (0, max_pct, 0),
+        Some(c) if c <= SOON_THRESHOLD_SECS => (1, 0.0, c),
+        Some(c) => (2, 0.0, c),
+    }
+}
+
+/// Account-level health glyph: green when comfortable, yellow when getting
+/// full, red when any window is maxed out.
+fn status_indicator(snap: &QuotaSnapshot) -> (&'static str, Style) {
+    if snap.windows.values().any(|w| w.is_exhausted()) {
+        return ("●", Style::new().red());
+    }
+    let max_pct = snap
+        .windows
+        .values()
+        .filter_map(|w| w.pct_used())
+        .fold(0.0_f64, f64::max);
+    if max_pct >= 0.85 {
+        ("●", Style::new().red())
+    } else if max_pct >= 0.60 {
+        ("●", Style::new().yellow())
+    } else {
+        ("●", Style::new().green())
     }
 }
 
@@ -220,15 +305,16 @@ fn render_reset(w: &LimitWindow) -> String {
     match (exhausted, reset) {
         (true, Some(d)) if d.num_seconds() > 0 => {
             format!(
-                "{} · {}",
+                "{} {} {}",
                 "limited".red().bold(),
+                "↻".dimmed(),
                 format_duration(d).yellow()
             )
         }
         (true, _) => "limited".red().bold().to_string(),
-        (_, Some(d)) if d.num_seconds() == 0 => "now".green().to_string(),
-        (_, Some(d)) => format_duration(d).cyan().to_string(),
-        (_, None) => "unknown".dimmed().to_string(),
+        (_, Some(d)) if d.num_seconds() == 0 => "ready".green().to_string(),
+        (_, Some(d)) => format!("{} {}", "↻".dimmed(), format_duration(d).cyan()),
+        (_, None) => "—".dimmed().to_string(),
     }
 }
 
