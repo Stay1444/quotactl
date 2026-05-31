@@ -6,9 +6,11 @@ use serde::Deserialize;
 
 use crate::cache::{LimitWindow, QuotaSnapshot};
 use crate::config::Account;
+use crate::providers::json_datetime_at;
 
 const CHATGPT_BASE: &str = "https://chatgpt.com";
 const API_BASE: &str = "https://api.openai.com";
+const ACCOUNT_CHECK_PATH: &str = "/backend-api/accounts/check/v4-2023-04-27";
 
 pub async fn fetch(account: &Account) -> QuotaSnapshot {
     match try_fetch(account).await {
@@ -16,6 +18,7 @@ pub async fn fetch(account: &Account) -> QuotaSnapshot {
         Err(e) => QuotaSnapshot {
             account_id: account.id.clone(),
             plan: None,
+            subscription_expires_at: None,
             windows: HashMap::new(),
             fetched_at: chrono::Utc::now(),
             fetch_error: Some(e.to_string()),
@@ -52,6 +55,12 @@ struct WhamRateLimitWindow {
     reset_at: Option<i64>,
 }
 
+#[derive(Debug, Default)]
+struct SubscriptionInfo {
+    plan: Option<String>,
+    expires_at: Option<DateTime<chrono::Utc>>,
+}
+
 async fn try_fetch(account: &Account) -> Result<QuotaSnapshot> {
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 quotactl/0.1")
@@ -59,11 +68,13 @@ async fn try_fetch(account: &Account) -> Result<QuotaSnapshot> {
 
     let mut windows = HashMap::new();
     let mut plan: Option<String> = None;
+    let mut subscription_expires_at: Option<DateTime<chrono::Utc>> = None;
     let mut failures = Vec::new();
 
     match fetch_wham(&client, account).await {
-        Ok(wham) => {
+        Ok((wham, wham_subscription_expires_at)) => {
             plan = wham.plan_type.or(wham.plan).or(wham.subscription);
+            subscription_expires_at = wham_subscription_expires_at;
 
             let resets_at = wham
                 .reset_at
@@ -122,10 +133,14 @@ async fn try_fetch(account: &Account) -> Result<QuotaSnapshot> {
     }
 
     if plan.is_none() {
-        plan = fetch_subscription_plan(&client, account).await;
+        let subscription = fetch_subscription_info(&client, account).await;
+        plan = subscription.plan;
+        subscription_expires_at = subscription_expires_at.or(subscription.expires_at);
+    } else if subscription_expires_at.is_none() {
+        subscription_expires_at = fetch_subscription_info(&client, account).await.expires_at;
     }
 
-    if windows.is_empty() && plan.is_none() {
+    if windows.is_empty() && plan.is_none() && subscription_expires_at.is_none() {
         anyhow::bail!(
             "no quota data returned{}",
             if failures.is_empty() {
@@ -139,13 +154,17 @@ async fn try_fetch(account: &Account) -> Result<QuotaSnapshot> {
     Ok(QuotaSnapshot {
         account_id: account.id.clone(),
         plan,
+        subscription_expires_at,
         windows,
         fetched_at: chrono::Utc::now(),
         fetch_error: None,
     })
 }
 
-async fn fetch_wham(client: &reqwest::Client, account: &Account) -> Result<WhamUsageResponse> {
+async fn fetch_wham(
+    client: &reqwest::Client,
+    account: &Account,
+) -> Result<(WhamUsageResponse, Option<DateTime<chrono::Utc>>)> {
     let mut req = client
         .get(format!("{}/backend-api/wham/usage", CHATGPT_BASE))
         .bearer_auth(&account.credentials.access_token);
@@ -165,7 +184,9 @@ async fn fetch_wham(client: &reqwest::Client, account: &Account) -> Result<WhamU
             body.chars().take(200).collect::<String>()
         );
     }
-    Ok(resp.json::<WhamUsageResponse>().await?)
+    let json: serde_json::Value = resp.json().await?;
+    let subscription_expires_at = subscription_expires_at_from_json(&json);
+    Ok((serde_json::from_value(json)?, subscription_expires_at))
 }
 
 async fn fetch_api_limits(
@@ -224,10 +245,60 @@ fn limit_window_from_percent(window: WhamRateLimitWindow) -> Option<LimitWindow>
     })
 }
 
-async fn fetch_subscription_plan(client: &reqwest::Client, account: &Account) -> Option<String> {
+async fn fetch_subscription_info(client: &reqwest::Client, account: &Account) -> SubscriptionInfo {
+    if let Some(info) = fetch_account_check_subscription_info(client, account).await {
+        return info;
+    }
+
     let resp = client
         .get(format!("{}/backend-api/me", CHATGPT_BASE))
         .bearer_auth(&account.credentials.access_token)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Referer", CHATGPT_BASE)
+        .header("Origin", CHATGPT_BASE)
+        .send()
+        .await
+        .ok();
+
+    let Some(resp) = resp else {
+        return SubscriptionInfo::default();
+    };
+
+    if !resp.status().is_success() {
+        return SubscriptionInfo::default();
+    }
+
+    let json: serde_json::Value = match resp.json().await {
+        Ok(json) => json,
+        Err(_) => return SubscriptionInfo::default(),
+    };
+
+    let plan = json
+        .pointer("/subscription/plan/id")
+        .or_else(|| json.pointer("/plan"))
+        .or_else(|| json.pointer("/subscription_plan"))
+        .or_else(|| json.pointer("/account_plan/name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    SubscriptionInfo {
+        plan,
+        expires_at: subscription_expires_at_from_json(&json),
+    }
+}
+
+async fn fetch_account_check_subscription_info(
+    client: &reqwest::Client,
+    account: &Account,
+) -> Option<SubscriptionInfo> {
+    let resp = client
+        .get(format!("{CHATGPT_BASE}{ACCOUNT_CHECK_PATH}"))
+        .bearer_auth(&account.credentials.access_token)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Referer", CHATGPT_BASE)
+        .header("Origin", CHATGPT_BASE)
         .send()
         .await
         .ok()?;
@@ -237,13 +308,87 @@ async fn fetch_subscription_plan(client: &reqwest::Client, account: &Account) ->
     }
 
     let json: serde_json::Value = resp.json().await.ok()?;
+    Some(account_check_subscription_info(
+        &json,
+        account.credentials.account_id.as_deref(),
+    ))
+}
 
-    json.pointer("/subscription/plan/id")
-        .or_else(|| json.pointer("/plan"))
-        .or_else(|| json.pointer("/subscription_plan"))
-        .or_else(|| json.pointer("/account_plan/name"))
+fn account_check_subscription_info(
+    json: &serde_json::Value,
+    account_id: Option<&str>,
+) -> SubscriptionInfo {
+    let account = account_id
+        .and_then(|id| {
+            json.pointer("/accounts")
+                .and_then(|accounts| accounts.get(id))
+        })
+        .or_else(|| json.pointer("/accounts/default"))
+        .or_else(|| {
+            json.pointer("/accounts")
+                .and_then(|accounts| accounts.as_object())
+                .and_then(|accounts| accounts.values().next())
+        })
+        .unwrap_or(json);
+
+    let plan = account
+        .pointer("/account/plan_type")
+        .or_else(|| account.pointer("/entitlement/subscription_plan"))
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .map(str::to_string);
+
+    let expires_at = if plan
+        .as_deref()
+        .map(|plan| plan.to_lowercase().contains("free"))
+        .unwrap_or(false)
+    {
+        None
+    } else {
+        subscription_expires_at_from_json(account)
+    };
+
+    SubscriptionInfo { plan, expires_at }
+}
+
+fn subscription_expires_at_from_json(json: &serde_json::Value) -> Option<DateTime<chrono::Utc>> {
+    json_datetime_at(
+        json,
+        &[
+            "/entitlement/expires_at",
+            "/entitlement/expiresAt",
+            "/entitlement/renews_at",
+            "/entitlement/renewsAt",
+            "/entitlement/cancels_at",
+            "/entitlement/cancelsAt",
+            "/subscription/expires_at",
+            "/subscription/expiresAt",
+            "/subscription/expires",
+            "/subscription/ends_at",
+            "/subscription/endsAt",
+            "/subscription/current_period_end",
+            "/subscription/currentPeriodEnd",
+            "/subscription/period_end",
+            "/subscription/periodEnd",
+            "/subscription/renewal_at",
+            "/subscription/renewalAt",
+            "/account/subscription/expires_at",
+            "/account/subscription/current_period_end",
+            "/account_plan/expires_at",
+            "/account_plan/current_period_end",
+            "/billing/subscription/expires_at",
+            "/billing/subscription/current_period_end",
+            "/subscription_expires_at",
+            "/subscription_expires",
+            "/subscription_expiration",
+            "/subscription_ends_at",
+            "/expires_at",
+            "/expiresAt",
+            "/current_period_end",
+            "/currentPeriodEnd",
+            "/renewal_at",
+            "/renewalAt",
+        ],
+    )
 }
 
 fn build_window(
@@ -378,5 +523,71 @@ mod tests {
         assert_eq!(window.limit, Some(100));
         assert_eq!(window.remaining, Some(42));
         assert!(window.resets_at.is_some());
+    }
+
+    #[test]
+    fn subscription_expiry_reads_common_backend_shapes() {
+        let json = serde_json::json!({
+            "subscription": {
+                "plan": { "id": "plus" },
+                "current_period_end": "2026-06-05T12:00:01Z"
+            }
+        });
+
+        assert_eq!(
+            subscription_expires_at_from_json(&json)
+                .unwrap()
+                .timestamp(),
+            1_780_660_801
+        );
+    }
+
+    #[test]
+    fn account_check_subscription_info_reads_entitlement_expiry() {
+        let json = serde_json::json!({
+            "accounts": {
+                "acct_1": {
+                    "account": {
+                        "plan_type": "plus"
+                    },
+                    "entitlement": {
+                        "subscription_plan": "chatgptplusplan",
+                        "expires_at": "2026-06-04T19:08:39+00:00",
+                        "renews_at": "2026-06-04T13:08:39+00:00"
+                    }
+                },
+                "default": {
+                    "account": {
+                        "plan_type": "free"
+                    }
+                }
+            }
+        });
+
+        let info = account_check_subscription_info(&json, Some("acct_1"));
+
+        assert_eq!(info.plan.as_deref(), Some("plus"));
+        assert_eq!(info.expires_at.unwrap().timestamp(), 1_780_600_119);
+    }
+
+    #[test]
+    fn account_check_subscription_info_ignores_free_entitlement_expiry() {
+        let json = serde_json::json!({
+            "accounts": {
+                "default": {
+                    "account": {
+                        "plan_type": "free"
+                    },
+                    "entitlement": {
+                        "expires_at": "2026-05-30T15:42:34+00:00"
+                    }
+                }
+            }
+        });
+
+        let info = account_check_subscription_info(&json, None);
+
+        assert_eq!(info.plan.as_deref(), Some("free"));
+        assert_eq!(info.expires_at, None);
     }
 }

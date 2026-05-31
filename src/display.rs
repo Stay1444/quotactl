@@ -89,17 +89,21 @@ fn print_account_row(account: &Account, snap: &Option<&QuotaSnapshot>) {
         }
 
         Some(snap) => {
-            let plan = snap
-                .plan
-                .as_deref()
-                .map(pretty_plan)
-                .unwrap_or_else(|| "plan unknown".to_string());
+            let plan = format!(
+                "{:<14}",
+                snap.plan
+                    .as_deref()
+                    .map(pretty_plan)
+                    .unwrap_or_else(|| "plan unknown".to_string())
+            );
+            let subscription_expiry = render_subscription_expiry(snap);
 
             println!(
-                "   {}  {:<30}  {}",
+                "   {}  {:<30}  {}  {}",
                 label.bold(),
                 ident.dimmed().to_string(),
-                plan.dimmed()
+                plan.dimmed(),
+                subscription_expiry
             );
 
             let windows = ordered_windows(snap);
@@ -225,6 +229,25 @@ fn render_reset(w: &LimitWindow) -> String {
         (_, Some(d)) if d.num_seconds() == 0 => "now".green().to_string(),
         (_, Some(d)) => format_duration(d).cyan().to_string(),
         (_, None) => "unknown".dimmed().to_string(),
+    }
+}
+
+fn render_subscription_expiry(snap: &QuotaSnapshot) -> String {
+    if snap
+        .plan
+        .as_deref()
+        .map(|plan| plan.to_lowercase().contains("free"))
+        .unwrap_or(false)
+    {
+        return "no subscription".dimmed().to_string();
+    }
+
+    match snap.time_until_subscription_expiry() {
+        Some(d) if d.num_seconds() == 0 => "expired".red().bold().to_string(),
+        Some(d) => format!("expires in {}", format_duration(d))
+            .cyan()
+            .to_string(),
+        None => "expiry unknown".dimmed().to_string(),
     }
 }
 
@@ -423,6 +446,7 @@ mod tests {
         let snapshot = QuotaSnapshot {
             account_id: "id".to_string(),
             plan: None,
+            subscription_expires_at: None,
             windows,
             fetched_at: chrono::Utc::now(),
             fetch_error: None,
@@ -462,5 +486,25 @@ mod tests {
             }),
             "42 left"
         );
+    }
+
+    #[test]
+    fn render_subscription_expiry_describes_known_and_unknown_expiry() {
+        let mut snapshot = QuotaSnapshot {
+            account_id: "id".to_string(),
+            plan: Some("plus".to_string()),
+            subscription_expires_at: Some(chrono::Utc::now() + Duration::hours(2)),
+            windows: HashMap::new(),
+            fetched_at: chrono::Utc::now(),
+            fetch_error: None,
+        };
+
+        assert!(render_subscription_expiry(&snapshot).contains("expires in"));
+
+        snapshot.subscription_expires_at = None;
+        assert!(render_subscription_expiry(&snapshot).contains("expiry unknown"));
+
+        snapshot.plan = Some("free".to_string());
+        assert!(render_subscription_expiry(&snapshot).contains("no subscription"));
     }
 }

@@ -2,7 +2,9 @@ pub mod anthropic;
 pub mod openai;
 
 use anyhow::Result;
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use futures::future::join_all;
+use serde_json::Value;
 
 use crate::auth;
 use crate::cache::{QuotaCache, QuotaSnapshot};
@@ -112,6 +114,99 @@ async fn fetch_one(account: &Account) -> QuotaSnapshot {
     account.provider.fetch_quota(account).await
 }
 
+fn json_datetime_at(json: &Value, paths: &[&str]) -> Option<DateTime<Utc>> {
+    paths
+        .iter()
+        .filter_map(|path| json.pointer(path))
+        .find_map(datetime_from_value)
+}
+
+fn datetime_from_value(value: &Value) -> Option<DateTime<Utc>> {
+    match value {
+        Value::String(raw) => datetime_from_str(raw),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .and_then(datetime_from_timestamp),
+        _ => None,
+    }
+}
+
+fn datetime_from_str(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    DateTime::parse_from_rfc3339(trimmed)
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok()
+        .or_else(|| {
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .and_then(datetime_from_timestamp)
+        })
+}
+
+fn datetime_from_timestamp(timestamp: i64) -> Option<DateTime<Utc>> {
+    let secs = if timestamp > 10_000_000_000 {
+        timestamp / 1000
+    } else {
+        timestamp
+    };
+    DateTime::from_timestamp(secs, 0)
+}
+
+fn next_monthly_anniversary_after(
+    started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let mut year = now.year();
+    let mut month = now.month();
+
+    for _ in 0..14 {
+        let candidate = monthly_anniversary(started_at, year, month)?;
+        if candidate > now {
+            return Some(candidate);
+        }
+
+        if month == 12 {
+            year += 1;
+            month = 1;
+        } else {
+            month += 1;
+        }
+    }
+
+    None
+}
+
+fn monthly_anniversary(started_at: DateTime<Utc>, year: i32, month: u32) -> Option<DateTime<Utc>> {
+    let day = started_at.day().min(days_in_month(year, month)?);
+    Utc.with_ymd_and_hms(
+        year,
+        month,
+        day,
+        started_at.hour(),
+        started_at.minute(),
+        started_at.second(),
+    )
+    .single()
+}
+
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+
+    Utc.with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
+        .single()
+        .map(|first_of_next| (first_of_next - chrono::Duration::days(1)).day())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +261,62 @@ mod tests {
         assert_eq!(Provider::OpenAI.glyph(), "◆");
         assert_eq!(Provider::OpenAI.default_label_prefix(), "chatgpt");
         assert_eq!(Provider::OpenAI.account_id_prefix(), "oai");
+    }
+
+    #[test]
+    fn json_datetime_at_reads_rfc3339_and_unix_millis() {
+        let json = serde_json::json!({
+            "subscription": {
+                "expires_at": "2026-06-05T12:00:01Z",
+                "current_period_end": 1_780_661_601_000i64
+            }
+        });
+
+        assert_eq!(
+            json_datetime_at(&json, &["/subscription/expires_at"])
+                .unwrap()
+                .timestamp(),
+            1_780_660_801
+        );
+        assert_eq!(
+            json_datetime_at(&json, &["/subscription/current_period_end"])
+                .unwrap()
+                .timestamp(),
+            1_780_661_601
+        );
+    }
+
+    #[test]
+    fn next_monthly_anniversary_uses_current_or_next_month() {
+        let started_at = DateTime::parse_from_rfc3339("2026-03-07T19:57:57Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-05-31T17:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert_eq!(
+            next_monthly_anniversary_after(started_at, now)
+                .unwrap()
+                .to_rfc3339(),
+            "2026-06-07T19:57:57+00:00"
+        );
+    }
+
+    #[test]
+    fn monthly_anniversary_clamps_long_months() {
+        let started_at = DateTime::parse_from_rfc3339("2026-01-31T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert_eq!(
+            next_monthly_anniversary_after(started_at, now)
+                .unwrap()
+                .to_rfc3339(),
+            "2026-02-28T12:00:00+00:00"
+        );
     }
 }

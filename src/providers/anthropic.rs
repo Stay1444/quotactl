@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::cache::{LimitWindow, QuotaSnapshot};
 use crate::config::Account;
+use crate::providers::{json_datetime_at, next_monthly_anniversary_after};
 
 const API_BASE: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
@@ -17,6 +18,7 @@ pub async fn fetch(account: &Account) -> QuotaSnapshot {
         Err(e) => QuotaSnapshot {
             account_id: account.id.clone(),
             plan: None,
+            subscription_expires_at: None,
             windows: HashMap::new(),
             fetched_at: chrono::Utc::now(),
             fetch_error: Some(e.to_string()),
@@ -76,7 +78,7 @@ async fn try_fetch(account: &Account) -> Result<QuotaSnapshot> {
         );
     }
 
-    let plan = detect_plan(&client, &account.credentials.access_token).await;
+    let subscription = detect_subscription(&client, &account.credentials.access_token).await;
 
     if status.as_u16() == 401 && windows.is_empty() {
         return Err(anyhow::anyhow!("unauthorized (token may need refresh)"));
@@ -90,7 +92,8 @@ async fn try_fetch(account: &Account) -> Result<QuotaSnapshot> {
 
     Ok(QuotaSnapshot {
         account_id: account.id.clone(),
-        plan,
+        plan: subscription.plan,
+        subscription_expires_at: subscription.expires_at,
         windows,
         fetched_at: chrono::Utc::now(),
         fetch_error: None,
@@ -116,6 +119,12 @@ struct OAuthProfileResponse {
 #[derive(Deserialize)]
 struct OAuthProfileOrganization {
     organization_type: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct SubscriptionInfo {
+    plan: Option<String>,
+    expires_at: Option<DateTime<chrono::Utc>>,
 }
 
 #[derive(Deserialize)]
@@ -176,29 +185,51 @@ async fn fetch_oauth_usage(account: &Account, client: &reqwest::Client) -> Resul
         anyhow::bail!("OAuth usage returned no quota windows");
     }
 
+    let subscription = fetch_oauth_subscription(client, &account.credentials.access_token).await;
+
     Ok(QuotaSnapshot {
         account_id: account.id.clone(),
-        plan: fetch_oauth_plan(client, &account.credentials.access_token).await,
+        plan: subscription.plan,
+        subscription_expires_at: subscription.expires_at,
         windows,
         fetched_at: chrono::Utc::now(),
         fetch_error: None,
     })
 }
 
-async fn fetch_oauth_plan(client: &reqwest::Client, token: &str) -> Option<String> {
+async fn fetch_oauth_subscription(client: &reqwest::Client, token: &str) -> SubscriptionInfo {
     let resp = client
         .get(format!("{}/api/oauth/profile", API_BASE))
         .bearer_auth(token)
         .header("Content-Type", "application/json")
         .send()
         .await
-        .ok()?;
+        .ok();
+
+    let Some(resp) = resp else {
+        return SubscriptionInfo::default();
+    };
 
     if !resp.status().is_success() {
-        return None;
+        return SubscriptionInfo::default();
     }
 
-    let profile: OAuthProfileResponse = resp.json().await.ok()?;
+    let json: serde_json::Value = match resp.json().await {
+        Ok(json) => json,
+        Err(_) => return SubscriptionInfo::default(),
+    };
+
+    let plan = serde_json::from_value(json.clone())
+        .ok()
+        .and_then(plan_from_organization_type);
+
+    SubscriptionInfo {
+        plan,
+        expires_at: subscription_expires_at_from_json(&json),
+    }
+}
+
+fn plan_from_organization_type(profile: OAuthProfileResponse) -> Option<String> {
     profile
         .organization?
         .organization_type
@@ -258,27 +289,114 @@ fn extra_usage_window(source: &OAuthExtraUsage) -> Option<LimitWindow> {
     })
 }
 
-async fn detect_plan(client: &reqwest::Client, token: &str) -> Option<String> {
+async fn detect_subscription(client: &reqwest::Client, token: &str) -> SubscriptionInfo {
     let resp = client
         .get(format!("{}/v1/organizations/me", API_BASE))
         .header("x-api-key", token)
         .header("anthropic-version", API_VERSION)
         .send()
         .await
-        .ok()?;
+        .ok();
+
+    let Some(resp) = resp else {
+        return SubscriptionInfo::default();
+    };
 
     if !resp.status().is_success() {
-        return None;
+        return SubscriptionInfo::default();
     }
 
-    let json: serde_json::Value = resp.json().await.ok()?;
+    let json: serde_json::Value = match resp.json().await {
+        Ok(json) => json,
+        Err(_) => return SubscriptionInfo::default(),
+    };
 
-    json.get("billing_tier")
+    let plan = json
+        .get("billing_tier")
         .or_else(|| json.get("plan"))
         .or_else(|| json.get("tier"))
         .or_else(|| json.get("subscription_plan"))
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .map(|s| s.to_string());
+
+    SubscriptionInfo {
+        plan,
+        expires_at: subscription_expires_at_from_json(&json),
+    }
+}
+
+fn subscription_expires_at_from_json(json: &serde_json::Value) -> Option<DateTime<chrono::Utc>> {
+    subscription_expires_at_from_json_at(json, chrono::Utc::now())
+}
+
+fn subscription_expires_at_from_json_at(
+    json: &serde_json::Value,
+    now: DateTime<chrono::Utc>,
+) -> Option<DateTime<chrono::Utc>> {
+    let direct = json_datetime_at(
+        json,
+        &[
+            "/organization/subscription/expires_at",
+            "/organization/subscription/expiresAt",
+            "/organization/subscription/ends_at",
+            "/organization/subscription/current_period_end",
+            "/organization/subscription/currentPeriodEnd",
+            "/organization/subscription/renewal_at",
+            "/organization/subscription/renewalAt",
+            "/organization/subscription_expires_at",
+            "/organization/subscription_expiration",
+            "/organization/current_period_end",
+            "/subscription/expires_at",
+            "/subscription/expiresAt",
+            "/subscription/ends_at",
+            "/subscription/current_period_end",
+            "/subscription/currentPeriodEnd",
+            "/subscription/renewal_at",
+            "/subscription/renewalAt",
+            "/billing/subscription/expires_at",
+            "/billing/subscription/current_period_end",
+            "/subscription_expires_at",
+            "/subscription_expires",
+            "/subscription_expiration",
+            "/subscription_ends_at",
+            "/expires_at",
+            "/expiresAt",
+            "/current_period_end",
+            "/currentPeriodEnd",
+            "/renewal_at",
+            "/renewalAt",
+        ],
+    );
+
+    direct.or_else(|| inferred_monthly_subscription_expiry(json, now))
+}
+
+fn inferred_monthly_subscription_expiry(
+    json: &serde_json::Value,
+    now: DateTime<chrono::Utc>,
+) -> Option<DateTime<chrono::Utc>> {
+    let is_active = json
+        .pointer("/organization/subscription_status")
+        .and_then(|v| v.as_str())
+        .map(|status| status.eq_ignore_ascii_case("active"))
+        .unwrap_or(false);
+    if !is_active {
+        return None;
+    }
+
+    let created_at = json_datetime_at(
+        json,
+        &[
+            "/organization/subscription_created_at",
+            "/organization/subscription/created_at",
+            "/organization/subscription/createdAt",
+            "/subscription_created_at",
+            "/subscription/created_at",
+            "/subscription/createdAt",
+        ],
+    )?;
+
+    next_monthly_anniversary_after(created_at, now)
 }
 
 fn header_u64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
@@ -394,5 +512,43 @@ mod tests {
         assert_eq!(header_u64(&headers, "limit"), Some(500));
         assert!(header_datetime(&headers, "reset").is_some());
         assert_eq!(header_u64(&headers, "missing"), None);
+    }
+
+    #[test]
+    fn subscription_expiry_reads_profile_shapes() {
+        let json = serde_json::json!({
+            "organization": {
+                "subscription": {
+                    "expires_at": "2026-06-05T12:00:01Z"
+                }
+            }
+        });
+
+        assert_eq!(
+            subscription_expires_at_from_json(&json)
+                .unwrap()
+                .timestamp(),
+            1_780_660_801
+        );
+    }
+
+    #[test]
+    fn subscription_expiry_infers_monthly_renewal_from_created_at() {
+        let json = serde_json::json!({
+            "organization": {
+                "subscription_status": "active",
+                "subscription_created_at": "2026-03-07T19:57:57.894721Z"
+            }
+        });
+        let now = DateTime::parse_from_rfc3339("2026-05-31T17:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        assert_eq!(
+            subscription_expires_at_from_json_at(&json, now)
+                .unwrap()
+                .to_rfc3339(),
+            "2026-06-07T19:57:57+00:00"
+        );
     }
 }

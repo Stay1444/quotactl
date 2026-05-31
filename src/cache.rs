@@ -41,6 +41,8 @@ impl LimitWindow {
 pub struct QuotaSnapshot {
     pub account_id: String,
     pub plan: Option<String>,
+    #[serde(default)]
+    pub subscription_expires_at: Option<DateTime<Utc>>,
     /// keyed by dimension name, e.g. "requests", "tokens", "messages"
     pub windows: HashMap<String, LimitWindow>,
     pub fetched_at: DateTime<Utc>,
@@ -54,6 +56,17 @@ impl QuotaSnapshot {
 
     pub fn is_stale(&self, threshold: Duration) -> bool {
         self.age() > threshold
+    }
+
+    pub fn time_until_subscription_expiry(&self) -> Option<Duration> {
+        self.subscription_expires_at.map(|expires_at| {
+            let d = expires_at - Utc::now();
+            if d < Duration::zero() {
+                Duration::zero()
+            } else {
+                d
+            }
+        })
     }
 }
 

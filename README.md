@@ -13,6 +13,7 @@ This project uses provider endpoints that are not formal public quota APIs. They
 - Add multiple Claude and ChatGPT accounts with OAuth.
 - Show short-window and weekly usage where available.
 - Show account identifiers so duplicate labels are still distinguishable.
+- Show how long remains until a detected subscription expiry.
 - Cache quota snapshots to avoid unnecessary refreshes.
 - Install or uninstall the binary into `/usr/local/bin`.
 
@@ -76,23 +77,23 @@ quotactl remove claude-main
 
   ◆ Anthropic ────────────────────────────────────────────────────────────────
 
-   claude-main       fp@example.com                  Max 5×
+   claude-main       fp@example.com                  Max 5×          expires in 18d
      Window      Used                         Remaining      Reset
      5h          ███████░░░░░░░░░░░   38%     unknown left   3h 12m
      weekly      ███████████░░░░░░░   61%     unknown left   4d 8h
 
-   claude-work       work@example.com                Pro
+   claude-work       work@example.com                Pro             expiry unknown
      Window      Used                         Remaining      Reset
      5h          ████████████████░░   89%     unknown left   42m
      weekly      ██████░░░░░░░░░░░░   33%     unknown left   5d 1h
 
   ◆ OpenAI ───────────────────────────────────────────────────────────────────
 
-   chatgpt-main      fp@example.com                  Plus
+   chatgpt-main      fp@example.com                  Plus            expires in 12d
      Window      Used                         Remaining      Reset
      messages    ███░░░░░░░░░░░░░░░   17%     66/80 left    2h 4m
 
-   chatgpt-work      work@example.com                Pro
+   chatgpt-work      work@example.com                Pro             expires in 27d
      Window      Used                         Remaining      Reset
      messages    █████████░░░░░░░░░   50%     40/80 left    1h 19m
 
