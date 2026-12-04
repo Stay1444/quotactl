@@ -50,18 +50,29 @@ impl Config {
 
     pub fn load() -> Result<Self> {
         let path = Self::config_path();
-        if !path.exists() {
-            return Ok(Config::default());
+        let mut config: Config = if path.exists() {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading config at {}", path.display()))?;
+            serde_json::from_str(&raw).context("parsing config")?
+        } else {
+            Config::default()
+        };
+        if let Some(cc) = claude_code_account() {
+            if !config.accounts.iter().any(|a| {
+                a.provider == Provider::Anthropic && a.credentials.email == cc.credentials.email
+            }) {
+                config.accounts.insert(0, cc);
+            }
         }
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading config at {}", path.display()))?;
-        serde_json::from_str(&raw).context("parsing config")
+        Ok(config)
     }
 
     pub fn save(&self) -> Result<()> {
         let path = Self::config_path();
         ensure_private_parent(&path)?;
-        let raw = serde_json::to_string_pretty(self)?;
+        let mut config = self.clone();
+        config.accounts.retain(|a| a.id != CLAUDE_CODE_ID);
+        let raw = serde_json::to_string_pretty(&config)?;
         write_private_file(&path, raw.as_bytes())?;
         Ok(())
     }
@@ -86,6 +97,32 @@ impl Config {
     pub fn find_mut(&mut self, id: &str) -> Option<&mut Account> {
         self.accounts.iter_mut().find(|a| a.id == id)
     }
+}
+
+const CLAUDE_CODE_ID: &str = "ant-claude-code";
+
+/// The account Claude Code is logged into (~/.claude/.credentials.json), never persisted.
+fn claude_code_account() -> Option<Account> {
+    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+    let read = |p: &str| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(home.join(p)).ok()?).ok()
+    };
+    let creds = read(".claude/.credentials.json")?;
+    let oauth = creds.get("claudeAiOauth")?;
+    let profile = read(".claude.json").unwrap_or_default();
+    Some(Account {
+        id: CLAUDE_CODE_ID.to_string(),
+        provider: Provider::Anthropic,
+        label: "claude-code".to_string(),
+        credentials: Credentials {
+            access_token: oauth["accessToken"].as_str()?.to_string(),
+            // Don't refresh: rotating the refresh token would log Claude Code out.
+            refresh_token: None,
+            expires_at: oauth["expiresAt"].as_i64().and_then(DateTime::from_timestamp_millis),
+            email: profile["oauthAccount"]["emailAddress"].as_str().map(str::to_string),
+            account_id: oauth["accountUuid"].as_str().map(str::to_string),
+        },
+    })
 }
 
 fn project_dirs() -> Option<ProjectDirs> {
